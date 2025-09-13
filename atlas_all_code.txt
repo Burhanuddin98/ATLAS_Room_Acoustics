@@ -1,0 +1,1726 @@
+﻿### FILE: C:\ATLAS\atlas\main.py
+from PySide6 import QtWidgets
+from atlas.ui.main_window import MainWindow
+
+def _load_qss(app):
+    try:
+        from importlib.resources import files
+        qss = (files('atlas.ui') / 'theme.qss').read_text(encoding='utf-8')
+        app.setStyleSheet(qss)
+    except Exception:
+        import os
+        p = os.path.join(os.path.dirname(__file__), 'ui', 'theme.qss')
+        if os.path.exists(p):
+            with open(p, 'r', encoding='utf-8') as f:
+                app.setStyleSheet(f.read())
+
+def main():
+    import sys
+    app = QtWidgets.QApplication(sys.argv)
+    _load_qss(app)
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+
+### FILE: C:\ATLAS\atlas\vispy_view.py
+import os
+os.environ.setdefault("VISPY_USE_APP", "pyside6")
+os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
+
+from vispy import app, scene
+from vispy.visuals.transforms import STTransform
+
+def create_canvas():
+    canvas = scene.SceneCanvas(title="ATLAS — VisPy View", keys="interactive",
+                               size=(1000, 700), bgcolor="#101418", show=False)
+    view = canvas.central_widget.add_view()
+    view.camera = "turntable"  # LMB rotate, RMB pan, wheel zoom
+
+    # Helpers
+    scene.visuals.XYZAxis(parent=view.scene)
+    grid = scene.visuals.GridLines(parent=view.scene)
+    grid.set_gl_state(depth_test=True)
+
+    # A demo object
+    box = scene.visuals.Box(width=1.0, height=1.0, depth=1.0,
+                            color=(0.2, 0.7, 1.0, 1.0),
+                            edge_color="white", parent=view.scene)
+    box.transform = STTransform()
+
+    # Simple animation to prove the render loop
+    def _tick(_):
+        box.transform.rotate(0.5, (0, 0, 1))
+        box.transform.rotate(0.25, (1, 0, 0))
+
+    timer = app.Timer(interval=1/60, connect=_tick, start=True)
+    return canvas
+
+
+
+### FILE: C:\ATLAS\atlas\__init__.py
+
+
+
+
+### FILE: C:\ATLAS\atlas\__main__.py
+from atlas.main import main
+
+if __name__ == "__main__":
+    main()
+
+
+
+### FILE: C:\ATLAS\atlas\analysis\classifier.py
+from __future__ import annotations
+from typing import Dict, List, Tuple
+import numpy as np
+import trimesh
+from atlas.core.scene import MeshNode
+
+# Labels we will output
+LABELS = ("Floor", "Ceiling", "Wall", "Glass", "Furniture", "Unknown")
+
+# Default label -> material mapping (you can edit these names to match your library)
+DEFAULT_CLASS_TO_MATERIAL = {
+    "Floor":     "Carpet",
+    "Ceiling":   "Gypsum",
+    "Wall":      "Concrete",
+    "Glass":     "Glass",
+    "Furniture": "Wood",
+    "Unknown":   "(none)",
+}
+
+def default_class_to_material() -> Dict[str, str]:
+    return dict(DEFAULT_CLASS_TO_MATERIAL)
+
+def _safe_area(mesh: trimesh.Trimesh) -> float:
+    try:
+        return float(mesh.area)
+    except Exception:
+        return 0.0
+
+def _dominant_normal_axis(mesh: trimesh.Trimesh) -> Tuple[int, float]:
+    """
+    Returns the dominant normal axis (0=x,1=y,2=z) and its mean absolute component in [0,1].
+    """
+    try:
+        n = np.asarray(mesh.face_normals, dtype=float)
+        if n.size == 0:
+            return 2, 0.0
+        mean_abs = np.mean(np.abs(n), axis=0)  # (3,)
+        axis = int(np.argmax(mean_abs))
+        return axis, float(mean_abs[axis])
+    except Exception:
+        return 2, 0.0
+
+def _verticality_score(mesh: trimesh.Trimesh) -> float:
+    # how horizontal the normals are on average (=> vertical surfaces)
+    try:
+        n = np.asarray(mesh.face_normals, dtype=float)
+        if n.size == 0:
+            return 0.0
+        return float(np.mean(np.sqrt(n[:,0]**2 + n[:,1]**2)))
+    except Exception:
+        return 0.0
+
+def _flatness_ratio(mesh: trimesh.Trimesh) -> float:
+    # bounding-box flatness: min extent / max extent (near 0 => very flat)
+    try:
+        ext = (mesh.bounds[1] - mesh.bounds[0]).astype(float)
+        if ext.size != 3:
+            return 1.0
+        mx = float(np.max(ext) + 1e-12)
+        mn = float(np.min(ext))
+        return mn / mx
+    except Exception:
+        return 1.0
+
+def _thickness_estimate(mesh: trimesh.Trimesh) -> float:
+    # crude: smallest bbox extent
+    try:
+        ext = (mesh.bounds[1] - mesh.bounds[0]).astype(float)
+        return float(np.min(ext))
+    except Exception:
+        return 0.0
+
+def _center_z(mesh: trimesh.Trimesh) -> float:
+    try:
+        c = mesh.bounds.mean(axis=0)
+        return float(c[2])
+    except Exception:
+        return 0.0
+
+def _extents(mesh: trimesh.Trimesh) -> np.ndarray:
+    try:
+        return (mesh.bounds[1] - mesh.bounds[0]).astype(float)
+    except Exception:
+        return np.zeros(3, dtype=float)
+
+def classify_parts(nodes: List[MeshNode]) -> Dict[str, Tuple[str, float]]:
+    """
+    Returns {uid: (label, confidence)} for each MeshNode in nodes.
+    Heuristics:
+      - Floor: flat, horizontal, close to scene min Z
+      - Ceiling: flat, horizontal, close to scene max Z
+      - Wall: tall, vertical normals, large area
+      - Glass: very thin thickness (smallest bbox extent), large, and near-vertical
+      - Furniture: small-ish area/volume vs scene
+      - Unknown: fallback
+    """
+    if not nodes:
+        return {}
+
+    # Scene Z-range for contextual thresholds
+    zmins, zmaxs = [], []
+    for n in nodes:
+        try:
+            zmins.append(float(n.geom.bounds[0,2]))
+            zmaxs.append(float(n.geom.bounds[1,2]))
+        except Exception:
+            pass
+    scene_zmin = min(zmins) if zmins else 0.0
+    scene_zmax = max(zmaxs) if zmaxs else 0.0
+    scene_height = max(scene_zmax - scene_zmin, 1e-6)
+
+    # Reference areas to scale "big enough"
+    areas = [max(_safe_area(n.geom), 1e-6) for n in nodes]
+    area_med = float(np.median(areas)) if areas else 1.0
+    area_max = float(max(areas)) if areas else 1.0
+
+    result: Dict[str, Tuple[str, float]] = {}
+    for n in nodes:
+        m = n.geom
+        area = _safe_area(m)
+        ext = _extents(m)
+        centerZ = _center_z(m)
+        dom_axis, dom_strength = _dominant_normal_axis(m)
+        verticality = _verticality_score(m)  # 1 ~ mostly vertical faces
+        flatness = _flatness_ratio(m)        # 0 ~ very flat
+        thick = _thickness_estimate(m)
+        rel_area = area / (area_max + 1e-9)
+
+        # thresholds (tweakable)
+        near_floor = (centerZ - scene_zmin) <= 0.10 * scene_height
+        near_ceiling = (scene_zmax - centerZ) <= 0.10 * scene_height
+        is_flat = flatness <= 0.10
+        is_thin = thick <= 0.03 * max(ext.max(), 1e-6)  # thin sheet
+        mostly_horizontal_normals = (dom_axis == 2 and dom_strength >= 0.65)
+        mostly_vertical_normals = (verticality >= 0.65)
+
+        label = "Unknown"
+        conf = 0.30
+
+        # Floor
+        if is_flat and mostly_horizontal_normals and near_floor:
+            label = "Floor"; conf = 0.85
+        # Ceiling
+        elif is_flat and mostly_horizontal_normals and near_ceiling:
+            label = "Ceiling"; conf = 0.85
+        # Walls
+        elif mostly_vertical_normals and rel_area >= 0.25:
+            label = "Wall"; conf = 0.75
+        # Glass (thin, vertical-ish, not tiny)
+        elif is_thin and mostly_vertical_normals and rel_area >= 0.10:
+            label = "Glass"; conf = 0.65
+        # Furniture (smaller area and not flat like slab)
+        elif rel_area <= 0.15 and not is_flat:
+            label = "Furniture"; conf = 0.60
+
+        result[n.uid] = (label, conf)
+
+    return result
+
+
+
+### FILE: C:\ATLAS\atlas\analysis\rays.py
+from __future__ import annotations
+import numpy as np
+import trimesh
+
+try:
+    from trimesh.ray.ray_pyembree import RayMeshIntersector as Intersector
+    _HAS_EMBREE = True
+except Exception:
+    from trimesh.ray.ray_triangle import RayMeshIntersector as Intersector
+    _HAS_EMBREE = False
+
+def shoot_rays(mesh: 'trimesh.Trimesh', origins: np.ndarray, directions: np.ndarray):
+    \"\"\"Return dict with points, index_tri, distance for first hits.\"\"\"
+    rmi = Intersector(mesh)
+    try:
+        points, idx_ray, idx_tri = rmi.intersects_location(origins, directions)
+        dist = np.linalg.norm(points - origins[idx_ray], axis=1)
+        return {\"points\": points, \"index_tri\": idx_tri, \"distance\": dist}
+    except Exception:
+        return {\"points\": np.empty((0,3)), \"index_tri\": np.empty((0,), dtype=int), \"distance\": np.empty((0,))}
+
+
+
+### FILE: C:\ATLAS\atlas\analysis\segment.py
+from __future__ import annotations
+from typing import List
+import numpy as np
+import trimesh
+
+# Optional: Open3D for plane segmentation & DBSCAN
+try:
+    import open3d as o3d
+    _HAS_O3D = True
+except Exception:
+    _HAS_O3D = False
+
+def _face_centroids(mesh: trimesh.Trimesh) -> np.ndarray:
+    V = np.asarray(mesh.vertices, dtype=np.float64)
+    F = np.asarray(mesh.faces, dtype=np.int64)
+    return V[F].mean(axis=1)  # (nF,3)
+
+def _diag_len(mesh: trimesh.Trimesh) -> float:
+    b = np.asarray(mesh.bounds, dtype=np.float64)
+    return float(np.linalg.norm(b[1] - b[0]))
+
+def _submeshes_from_groups(mesh: trimesh.Trimesh, groups: List[List[int]]) -> List[trimesh.Trimesh]:
+    if not groups:
+        return []
+    subs = mesh.submeshes(groups, only_watertight=False, append=True)
+    out = []
+    for m in subs:
+        if not isinstance(m, trimesh.Trimesh):
+            try:
+                m = m.as_trimesh()
+            except Exception:
+                continue
+        if len(m.faces) < 5:
+            continue
+        out.append(m)
+    return out
+
+def _plane_segments_o3d(mesh: trimesh.Trimesh, max_planes: int = 6) -> List[List[int]]:
+    """Find large planes (floor, walls, ceiling) using O3D RANSAC on face centroids."""
+    if not _HAS_O3D:
+        return []
+    C = _face_centroids(mesh)
+    pcd = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(C))
+    residual_idx = np.arange(len(C))
+    groups: List[List[int]] = []
+
+    diag = _diag_len(mesh)
+    dist_thr = max(1e-5, 0.01 * diag)  # 1% of diag
+    min_points = max(50, len(C)//100)  # sizeable planes only
+
+    for _ in range(max_planes):
+        if len(residual_idx) < min_points:
+            break
+        sub = pcd.select_by_index(residual_idx.tolist())
+        try:
+            plane, inliers = sub.segment_plane(distance_threshold=dist_thr, ransac_n=3, num_iterations=1000)
+        except Exception:
+            break
+        inliers = np.asarray(inliers, dtype=np.int64)
+        if inliers.size < min_points:
+            break
+        # Map back to original face indices
+        sel = residual_idx[inliers].tolist()
+        groups.append(sel)
+        # Remove them and continue
+        mask = np.ones(len(residual_idx), dtype=bool)
+        mask[inliers] = False
+        residual_idx = residual_idx[mask]
+    return groups
+
+def _dbscan_clusters_o3d(mesh: trimesh.Trimesh) -> List[List[int]]:
+    """Cluster remaining faces by spatial proximity (face centroids) using O3D DBSCAN."""
+    if not _HAS_O3D:
+        return []
+    C = _face_centroids(mesh)
+    pcd = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(C))
+    diag = _diag_len(mesh)
+    eps = max(1e-5, 0.03 * diag)       # 3% of diag
+    min_pts = max(20, len(C)//500)     # avoid tiny noise clusters
+    try:
+        labels = np.asarray(pcd.cluster_dbscan(eps=eps, min_points=int(min_pts), print_progress=False))
+    except Exception:
+        return []
+    groups: List[List[int]] = []
+    for lab in np.unique(labels):
+        if lab < 0:
+            continue
+        idx = np.nonzero(labels == lab)[0]
+        if idx.size >= 10:
+            groups.append(idx.tolist())
+    return groups
+
+def _shatter_by_normal(mesh: trimesh.Trimesh, faces_idx: List[int]) -> List[List[int]]:
+    """If a cluster mixes vertical & horizontal faces, split by normal orientation."""
+    if not faces_idx:
+        return []
+    n = mesh.face_normals[faces_idx]
+    hz = np.abs(n[:,2])
+    vmask = hz < 0.5   # roughly vertical
+    hmask = hz >= 0.5  # roughly horizontal
+    out: List[List[int]] = []
+    if vmask.sum() > 0:
+        out.append([faces_idx[i] for i in np.nonzero(vmask)[0].tolist()])
+    if hmask.sum() > 0:
+        out.append([faces_idx[i] for i in np.nonzero(hmask)[0].tolist()])
+    return out if len(out) > 1 else [faces_idx]
+
+def segment_mesh_auto(mesh: trimesh.Trimesh) -> List[trimesh.Trimesh]:
+    """
+    Robust auto-segmentation:
+      1) Extract big planes (RANSAC) -> groups
+      2) DBSCAN cluster remaining faces -> groups
+      3) Split mixed-orientation clusters by normals
+      4) Build submeshes from all groups
+      5) If still single, fall back to connected-components
+    """
+    nF = int(len(mesh.faces))
+    if nF == 0:
+        return []
+
+    all_idx = set(range(nF))
+    groups: List[List[int]] = []
+
+    # 1) Planes (if Open3D present)
+    plane_groups = _plane_segments_o3d(mesh)
+    used = set(i for g in plane_groups for i in g)
+    remain = list(sorted(all_idx - used))
+    groups.extend(plane_groups)
+
+    # 2) DBSCAN on remaining (if Open3D present)
+    if remain and _HAS_O3D:
+        # Build a temp mesh view to keep face indices aligned
+        # We cluster using original centroids but select only 'remain' faces
+        labels = np.full(nF, -1, dtype=int)
+        # Run DBSCAN on remain faces only
+        import open3d as o3d
+        C = _face_centroids(mesh)
+        pcd = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(C[remain]))
+        diag = _diag_len(mesh)
+        eps = max(1e-5, 0.03 * diag)
+        min_pts = max(10, nF//800)
+        lab = np.asarray(pcd.cluster_dbscan(eps=eps, min_points=int(min_pts), print_progress=False))
+        # Map back
+        for loc, g in enumerate(lab):
+            if g >= 0:
+                labels[remain[loc]] = g
+        for gval in np.unique(labels):
+            if gval < 0:
+                continue
+            idx = np.nonzero(labels == gval)[0].tolist()
+            if len(idx) >= 10:
+                groups.append(idx)
+
+    # 3) Split mixed clusters by orientation
+    refined: List[List[int]] = []
+    for g in groups:
+        refined.extend(_shatter_by_normal(mesh, g))
+
+    # Remove duplicates & trivial groups
+    uniq = []
+    seen = set()
+    for g in refined:
+        s = tuple(sorted(set(g)))
+        if len(s) < 5:
+            continue
+        if s in seen:
+            continue
+        seen.add(s)
+        uniq.append(list(s))
+
+    # 4) Build submeshes
+    subs = _submeshes_from_groups(mesh, uniq)
+
+    # 5) Fallback if we ended up with nothing or a single submesh
+    if len(subs) <= 1:
+        for m in mesh.split(only_watertight=False):
+            subs.append(m)
+        # still none? return original
+        if not subs:
+            subs = [mesh]
+
+    return subs
+
+
+
+### FILE: C:\ATLAS\atlas\analysis\segment_adaptive.py
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import List, Tuple, Dict, Optional
+import os, io, time
+import numpy as np
+import trimesh
+
+LOG_FILE = r"C:\ATLAS\logs\segmentation.txt"
+LOG_ON = os.environ.get("ATLAS_SEGMENT_LOG", "0") == "1"
+def _log(msg: str) -> None:
+    if not LOG_ON: return
+    try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        with io.open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(msg.rstrip() + "\n")
+    except Exception:
+        pass
+
+@dataclass
+class Part:
+    name: str
+    mesh: trimesh.Trimesh
+    face_indices: np.ndarray
+
+_RNG = np.random.RandomState(42)
+
+def _pca_frame(verts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    V = np.asarray(verts, dtype=np.float64)
+    mu = V.mean(axis=0)
+    X  = V - mu
+    U, S, Vt = np.linalg.svd(X, full_matrices=False)
+    R = Vt
+    if np.linalg.det(R) < 0:
+        R[2] *= -1.0
+    return mu, R
+
+def _face_centers_areas(mesh: trimesh.Trimesh) -> Tuple[np.ndarray, np.ndarray]:
+    V = mesh.vertices; F = mesh.faces
+    tri = V[F]
+    C = tri.mean(axis=1)
+    e1 = tri[:,1]-tri[:,0]; e2 = tri[:,2]-tri[:,0]
+    A = 0.5*np.linalg.norm(np.cross(e1,e2), axis=1)
+    return C, A
+
+def _sub_from_faces(mesh: trimesh.Trimesh, idx: np.ndarray) -> Optional[trimesh.Trimesh]:
+    if idx is None or idx.size == 0: return None
+    try:
+        sub = mesh.submeshes([idx.tolist()], append=True, repair=False)
+        m = sub[0] if isinstance(sub, list) and sub else sub
+        if isinstance(m, trimesh.Trimesh) and len(m.faces) > 0:
+            return m
+    except Exception:
+        pass
+    return None
+
+def _kmeans_np(X: np.ndarray, k: int, iters: int = 40, min_size: int = 1) -> np.ndarray:
+    n = X.shape[0]
+    if n == 0 or k <= 1: return np.zeros(n, dtype=int)
+    centers = np.empty((k, X.shape[1]), dtype=float)
+    i0 = _RNG.randint(0, n); centers[0] = X[i0]
+    d2 = ((X-centers[0])**2).sum(axis=1)
+    for j in range(1, k):
+        p = d2 / (d2.sum() + 1e-12)
+        centers[j] = X[_RNG.choice(n, p=p)]
+        d2 = np.minimum(d2, ((X-centers[j])**2).sum(axis=1))
+    labels = np.zeros(n, dtype=int)
+    for _ in range(iters):
+        dist = ((X[:,None,:]-centers[None,:,:])**2).sum(axis=2)
+        new = np.argmin(dist, axis=1)
+        if np.array_equal(new, labels): break
+        labels = new
+        for j in range(k):
+            m = labels==j
+            if m.any(): centers[j] = X[m].mean(axis=0)
+    if min_size > 1:
+        for j in range(k):
+            m = labels==j
+            if m.sum() < min_size:
+                big = [t for t in range(k) if (labels==t).sum() >= min_size]
+                if not big:
+                    labels[:] = 0; break
+                d = [np.linalg.norm(centers[t]-centers[j]) for t in big]
+                labels[m] = big[int(np.argmin(d))]
+    return labels
+
+def segment_welded_room(mesh: trimesh.Trimesh,
+                        force_room6: bool = False,
+                        log: Optional[bool] = None) -> List[Part]:
+    """
+    Deterministic splitter for welded rooms.
+    If force_room6=True: ALWAYS assign faces to 6 PCA-AABB planes and return the non-empty buckets.
+    """
+    t0 = time.time()
+    if len(mesh.faces) == 0: return []
+
+    Cw, Af = _face_centers_areas(mesh)
+    mu, R  = _pca_frame(mesh.vertices)
+    C = (Cw - mu) @ R.T
+
+    mins = C.min(axis=0); maxs = C.max(axis=0); ext = maxs - mins + 1e-12
+    # distances to 6 planes: X-, X+, Y-, Y+, Z-, Z+
+    D = np.stack([
+        np.abs(C[:,0]-mins[0]), np.abs(C[:,0]-maxs[0]),
+        np.abs(C[:,1]-mins[1]), np.abs(C[:,1]-maxs[1]),
+        np.abs(C[:,2]-mins[2]), np.abs(C[:,2]-maxs[2]),
+    ], axis=1)
+    labels6 = ["Wall_West","Wall_East","Wall_South","Wall_North","Floor","Ceiling"]
+    nearest = np.argmin(D, axis=1)
+
+    # --- FORCE-ROOM6 PATH: no pruning, no merging, no KMeans ---
+    if force_room6:
+        parts: List[Part] = []
+        for j, name in enumerate(labels6):
+            idx = np.nonzero(nearest==j)[0]
+            m = _sub_from_faces(mesh, idx)
+            if m is not None:
+                parts.append(Part(name=name, mesh=m, face_indices=idx))
+        # Guarantee at least 4 by splitting largest bucket if needed
+        if len(parts) < 4:
+            sizes = [len(p.mesh.faces) for p in parts]
+            if sizes:
+                k = int(np.argmax(sizes))
+                idx = parts[k].face_indices
+                X = C[idx]
+                labs = _kmeans_np(X, k=2, iters=30, min_size=max(10, len(idx)//200))
+                a = idx[labs==0]; b = idx[labs==1]
+                pa = _sub_from_faces(mesh, a); pb = _sub_from_faces(mesh, b)
+                base = parts[k].name
+                parts.pop(k)
+                if pa is not None: parts.append(Part(name=f"{base}_A", mesh=pa, face_indices=a))
+                if pb is not None: parts.append(Part(name=f"{base}_B", mesh=pb, face_indices=b))
+        if (log if log is not None else LOG_ON):
+            _log("=== ATLAS Force6 Segmentation ===")
+            for p in parts: _log(f"  - {p.name}: faces={len(p.mesh.faces)} area={float(p.mesh.area):.6f}")
+            _log("")
+        return parts if parts else [Part(name="Whole", mesh=mesh.copy(), face_indices=np.arange(len(mesh.faces)))]
+
+    # --- Adaptive (non-force) path: simple pruning + optional KMeans ---
+    areas = {j: float(Af[nearest==j].sum()) for j in range(6)}
+    nz = [a for a in areas.values() if a>0]
+    med = float(np.median(nz)) if nz else 0.0
+    thr = max(1e-9, 0.10*med)
+    keep = [j for j in range(6) if areas[j] >= thr] or [int(np.argmax([areas[j] for j in range(6)]))]
+    assigned = np.zeros(len(C), dtype=bool)
+    for j in keep: assigned[nearest==j] = True
+    remainder = np.nonzero(~assigned)[0]
+
+    parts: List[Part] = []
+    for j in keep:
+        idx = np.nonzero(nearest==j)[0]
+        m = _sub_from_faces(mesh, idx)
+        if m is not None: parts.append(Part(name=labels6[j], mesh=m, face_indices=idx))
+
+    strong_axes = int((ext > 0.05*np.median(ext)).sum())
+    if (len(parts) < 4) and (remainder.size >= 20) and (strong_axes >= 2):
+        need = max(1, 4 - len(parts)); need = min(need, 3)
+        X = C[remainder]
+        min_faces = max(10, int(len(mesh.faces)//400))
+        labs = _kmeans_np(X, k=need, iters=40, min_size=min_faces)
+        for k in np.unique(labs):
+            idx = remainder[labs==k]
+            m = _sub_from_faces(mesh, idx)
+            if m is not None:
+                parts.append(Part(name=f"Cluster_{int(k)+1}", mesh=m, face_indices=idx))
+
+    if not parts:
+        parts = [Part(name="Whole", mesh=mesh.copy(), face_indices=np.arange(len(mesh.faces), dtype=int))]
+
+    if (log if log is not None else LOG_ON):
+        _log("=== ATLAS Welded-Room Segmentation ===")
+        for p in parts: _log(f"  - {p.name}: faces={len(p.mesh.faces)} area={float(p.mesh.area):.6f}")
+        _log("")
+    return parts
+
+
+
+### FILE: C:\ATLAS\atlas\analysis\segment_force.py
+from __future__ import annotations
+from typing import List, Tuple
+import numpy as np
+import trimesh
+
+def _pca_frame(V: np.ndarray):
+    V = np.asarray(V, dtype=np.float64)
+    mu = V.mean(axis=0)
+    X  = V - mu
+    # PCA via SVD
+    U, S, Vt = np.linalg.svd(X, full_matrices=False)
+    R = Vt
+    if np.linalg.det(R) < 0:
+        R[2] *= -1.0
+    return mu, R
+
+def _sub_from_faces(mesh: trimesh.Trimesh, idx):
+    if idx is None: return None
+    idx = np.asarray(idx, dtype=int)
+    if idx.size < 5: return None
+    try:
+        subs = mesh.submeshes([idx.tolist()], append=True, repair=False)
+        m = subs[0] if isinstance(subs, list) and subs else subs
+        if isinstance(m, trimesh.Trimesh) and len(m.faces) >= 5:
+            return m
+    except Exception:
+        pass
+    return None
+
+def forced_room_partition(mesh: trimesh.Trimesh) -> List[Tuple[str, trimesh.Trimesh]]:
+    """
+    Deterministic split: project to PCA room frame, then assign each face centroid
+    to the nearest AABB plane (±X, ±Y, ±Z). Labels:
+      Z- : Floor,  Z+ : Ceiling,  X- : Wall_West, X+ : Wall_East,  Y- : Wall_South, Y+ : Wall_North
+    This guarantees multiple parts unless the mesh is extremely degenerate.
+    """
+    if len(mesh.faces) == 0:
+        return []
+    V = np.asarray(mesh.vertices, dtype=np.float64)
+    F = np.asarray(mesh.faces, dtype=np.int64)
+    tris     = V[F]                              # (nF,3,3)
+    centers  = tris.mean(axis=1)                 # (nF,3)
+
+    mu, R = _pca_frame(V)
+    C = (centers - mu) @ R.T                     # centroids in PCA frame
+
+    mins = C.min(axis=0); maxs = C.max(axis=0)
+
+    # Distances to 6 planes of the PCA AABB
+    dx_min = np.abs(C[:,0] - mins[0])   # -> Wall_West
+    dx_max = np.abs(C[:,0] - maxs[0])   # -> Wall_East
+    dy_min = np.abs(C[:,1] - mins[1])   # -> Wall_South
+    dy_max = np.abs(C[:,1] - maxs[1])   # -> Wall_North
+    dz_min = np.abs(C[:,2] - mins[2])   # -> Floor
+    dz_max = np.abs(C[:,2] - maxs[2])   # -> Ceiling
+
+    D = np.stack([dz_min, dz_max, dx_min, dx_max, dy_min, dy_max], axis=1)
+    bucket = np.argmin(D, axis=1)  # 0..5
+
+    # Face indices per bucket
+    idxs = [np.nonzero(bucket == k)[0] for k in range(6)]
+
+    # Build meshes
+    labels = ["Floor", "Ceiling", "Wall_West", "Wall_East", "Wall_South", "Wall_North"]
+    parts: List[Tuple[str, trimesh.Trimesh]] = []
+    for lab, idc in zip(labels, idxs):
+        m = _sub_from_faces(mesh, idc)
+        if m is not None:
+            parts.append((lab, m))
+
+    # Safety: if everything collapsed to one bucket, split that bucket by the longer lateral axis
+    if len(parts) <= 1:
+        # choose the bucket with max faces
+        sizes = [len(idc) for idc in idxs]
+        k = int(np.argmax(sizes))
+        idc = idxs[k]
+        if idc.size >= 10:
+            # split by sign of centered X or Y (pick axis with larger extent)
+            extent = maxs - mins
+            axis = 0 if extent[0] >= extent[1] else 1  # 0:X, 1:Y
+            cut  = (mins[axis] + maxs[axis]) * 0.5
+            sideA = idc[np.nonzero(C[idc, axis] <= cut)[0]]
+            sideB = idc[np.nonzero(C[idc, axis] >  cut)[0]]
+            mA = _sub_from_faces(mesh, sideA)
+            mB = _sub_from_faces(mesh, sideB)
+            parts = []
+            if mA is not None: parts.append((f"{labels[k]}_A", mA))
+            if mB is not None: parts.append((f"{labels[k]}_B", mB))
+
+    return parts
+
+
+
+### FILE: C:\ATLAS\atlas\analysis\segment_semantic.py
+from __future__ import annotations
+from typing import List, Tuple
+import numpy as np
+import trimesh
+
+def _pca_room_frame(vertices: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Return (mean, R) where R rotates vertices into a right-handed PCA frame.
+    """
+    V = np.asarray(vertices, dtype=np.float64)
+    mu = V.mean(axis=0)
+    X = V - mu
+    # SVD for PCA
+    U, S, Vt = np.linalg.svd(X, full_matrices=False)
+    R = Vt  # rows are principal directions
+    # ensure right-handed
+    if np.linalg.det(R) < 0:
+        R[2] *= -1.0
+    return mu, R
+
+def _sub_from_faces(mesh: trimesh.Trimesh, idx: np.ndarray):
+    if idx is None or idx.size < 5:
+        return None
+    try:
+        subs = mesh.submeshes([idx.tolist()], append=True, repair=False)
+        m = subs[0] if isinstance(subs, list) and subs else subs
+        if isinstance(m, trimesh.Trimesh) and len(m.faces) >= 5:
+            return m
+    except Exception:
+        pass
+    return None
+
+def semantic_split_room_aligned(mesh: trimesh.Trimesh) -> List[Tuple[str, trimesh.Trimesh]]:
+    """
+    PCA-align the mesh to its room frame, then split faces into:
+      Floor, Ceiling, Wall_North/South/East/West, Horizontal (other slabs)
+    Always returns as many non-empty parts as possible.
+    """
+    if len(mesh.faces) == 0:
+        return []
+
+    V = np.asarray(mesh.vertices, dtype=np.float64)
+    F = np.asarray(mesh.faces, dtype=np.int64)
+
+    mu, R = _pca_room_frame(V)
+
+    # Rotate centroids and normals into PCA frame (no in-place geometry change)
+    tris = V[F]                                  # (nF,3,3)
+    centers = tris.mean(axis=1)                  # (nF,3)
+    centers_pca = (centers - mu) @ R.T           # (nF,3)
+
+    fn = np.asarray(mesh.face_normals, dtype=np.float64)
+    fn_pca = fn @ R.T
+
+    # Axis-aligned bounds in PCA frame
+    mins = centers_pca.min(axis=0)
+    maxs = centers_pca.max(axis=0)
+    ext = maxs - mins
+    if not np.all(np.isfinite(ext)) or (ext <= 0).any():
+        # Fallback to mesh bounds if centroids are degenerate
+        b = mesh.bounds
+        mins = (b[0] - mu) @ R.T
+        maxs = (b[1] - mu) @ R.T
+        ext = maxs - mins
+
+    # Horizontal vs vertical by PCA Z component of normals
+    hz = np.abs(fn_pca[:,2])
+    horiz_idx = np.nonzero(hz > 0.8)[0]
+    vert_idx  = np.nonzero(hz <= 0.8)[0]
+
+    parts: List[Tuple[str, trimesh.Trimesh]] = []
+
+    # ---- Floors & ceilings by Z-bands (bottom/top 20%) ----
+    if horiz_idx.size:
+        zc = centers_pca[horiz_idx, 2]
+        zmin, zmax = zc.min(), zc.max()
+        H = max(zmax - zmin, 1e-9)
+        floor_faces   = horiz_idx[np.nonzero(zc < zmin + 0.20 * H)[0]]
+        ceiling_faces = horiz_idx[np.nonzero(zc > zmax - 0.20 * H)[0]]
+        other_h       = np.setdiff1d(horiz_idx, np.r_[floor_faces, ceiling_faces], assume_unique=False)
+
+        m = _sub_from_faces(mesh, floor_faces);   parts += [("Floor", m)]   if m is not None else []
+        m = _sub_from_faces(mesh, ceiling_faces); parts += [("Ceiling", m)] if m is not None else []
+        m = _sub_from_faces(mesh, other_h);       parts += [("Horizontal", m)] if m is not None else []
+
+    # ---- Walls: assign by nearest side of the PCA-aligned AABB ----
+    if vert_idx.size:
+        c = centers_pca[vert_idx]  # (nV,3)
+        # distances to each side
+        dx_min = np.abs(c[:,0] - mins[0])
+        dx_max = np.abs(c[:,0] - maxs[0])
+        dy_min = np.abs(c[:,1] - mins[1])
+        dy_max = np.abs(c[:,1] - maxs[1])
+
+        # choose side with smallest distance
+        # 0: -X (West), 1: +X (East), 2: -Y (South), 3: +Y (North)
+        dstack = np.stack([dx_min, dx_max, dy_min, dy_max], axis=1)
+        side = np.argmin(dstack, axis=1)
+
+        west  = vert_idx[np.nonzero(side == 0)[0]]
+        east  = vert_idx[np.nonzero(side == 1)[0]]
+        south = vert_idx[np.nonzero(side == 2)[0]]
+        north = vert_idx[np.nonzero(side == 3)[0]]
+
+        m = _sub_from_faces(mesh, north); parts += [("Wall_North", m)] if m is not None else []
+        m = _sub_from_faces(mesh, south); parts += [("Wall_South", m)] if m is not None else []
+        m = _sub_from_faces(mesh, east ); parts += [("Wall_East",  m)] if m is not None else []
+        m = _sub_from_faces(mesh, west ); parts += [("Wall_West",  m)] if m is not None else []
+
+    # Drop parts that are vanishingly small (<= 0.5% of max area)
+    if parts:
+        areas = np.array([float(p[1].area) for p in parts], dtype=float)
+        Amax = max(areas.max(), 1e-9)
+        keep = [i for i,a in enumerate(areas) if a >= 0.005 * Amax]
+        parts = [parts[i] for i in keep] if keep else parts[:1]
+
+    return parts
+
+
+
+### FILE: C:\ATLAS\atlas\analysis\__init__.py
+
+
+
+
+### FILE: C:\ATLAS\atlas\core\materials.py
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import List, Dict, Optional, Tuple
+
+@dataclass
+class Material:
+    name: str
+    bands_hz: List[float]
+    alpha: List[float]
+    scatter: List[float]
+    kind: str = 'generic'
+    notes: str = ''
+
+@dataclass
+class MaterialLibrary:
+    bands_hz: List[float]
+    materials: Dict[str, Material] = field(default_factory=dict)
+
+    def get(self, name: str) -> Optional[Material]:
+        return self.materials.get(name)
+
+    def names(self) -> List[str]:
+        return sorted(self.materials.keys(), key=str.lower)
+
+# Simple color dictionary (RGBA in 0..1)
+_MAT_COLORS: Dict[str, Tuple[float,float,float,float]] = {
+    'Concrete': (0.65, 0.65, 0.65, 0.45),
+    'Carpet':   (0.50, 0.25, 0.20, 0.45),
+    'Gypsum':   (1.00, 0.98, 0.85, 0.45),
+    'Wood':     (0.72, 0.55, 0.30, 0.45),
+    'Curtain':  (0.70, 0.10, 0.20, 0.45),
+    'Glass':    (0.60, 0.80, 1.00, 0.30),
+}
+
+_DEFAULT_SOLID = (0.0, 1.0, 0.0, 0.30)   # neon-green translucent (fallback)
+
+def color_for_material(name: str) -> tuple:
+    if not name or name == '(none)':
+        return _DEFAULT_SOLID
+    # exact hit
+    if name in _MAT_COLORS:
+        return _MAT_COLORS[name]
+    # fuzzy by keyword
+    key = name.lower()
+    if 'concrete' in key: return _MAT_COLORS['Concrete']
+    if 'gypsum' in key or 'plaster' in key: return _MAT_COLORS['Gypsum']
+    if 'carpet' in key: return _MAT_COLORS['Carpet']
+    if 'wood' in key or 'plywood' in key: return _MAT_COLORS['Wood']
+    if 'curtain' in key or 'fabric' in key: return _MAT_COLORS['Curtain']
+    if 'glass' in key: return _MAT_COLORS['Glass']
+    return _DEFAULT_SOLID
+
+@dataclass
+class MaterialAssignment:
+    by_mesh_uid: Dict[str, str] = field(default_factory=dict)  # uid -> material name
+
+    def set_for_mesh(self, mesh_uid: str, mat_name: str):
+        self.by_mesh_uid[mesh_uid] = mat_name
+
+    def get_for_mesh(self, mesh_uid: str) -> Optional[str]:
+        return self.by_mesh_uid.get(mesh_uid)
+
+    def clear_for_mesh(self, mesh_uid: str):
+        self.by_mesh_uid.pop(mesh_uid, None)
+
+
+
+### FILE: C:\ATLAS\atlas\core\scene.py
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import List, Dict, Optional
+import itertools
+
+_id_counter = itertools.count(1)
+
+def new_id(prefix='N'):
+    return f'{prefix}{next(_id_counter):06d}'
+
+@dataclass
+class MeshNode:
+    name: str
+    uid: str
+    path: str
+    geom: 'trimesh.Trimesh'          # forward ref; actual type at runtime
+    material: str = '(none)'
+
+class SceneModel:
+    def __init__(self):
+        self.nodes: List[MeshNode] = []          # list of submeshes (parts)
+
+    def clear(self):
+        self.nodes.clear()
+
+    def add_nodes(self, nodes: List[MeshNode]):
+        self.nodes.extend(nodes)
+
+    def by_uid(self, uid: str) -> Optional[MeshNode]:
+        for n in self.nodes:
+            if n.uid == uid:
+                return n
+        return None
+
+
+
+### FILE: C:\ATLAS\atlas\core\__init__.py
+
+
+
+
+### FILE: C:\ATLAS\atlas\io\geometry.py
+from __future__ import annotations
+from typing import List, Tuple
+import numpy as np
+import trimesh
+from atlas.core.scene import MeshNode, new_id
+from atlas.analysis.segment_adaptive import segment_welded_room  # << uses your mesh-contrast pre-pass
+
+# ---- Cleanup ----
+def _clean(m: 'trimesh.Trimesh') -> 'trimesh.Trimesh':
+    for fn in ('remove_degenerate_faces','remove_duplicate_faces','remove_infinite_values','fill_holes'):
+        f = getattr(m, fn, None)
+        if callable(f):
+            try: f()
+            except Exception: pass
+    _ = m.edges_unique
+    return m
+
+# ---- Public utils (kept for UI) ----
+def scaled_copy(mesh: 'trimesh.Trimesh', scale: float) -> 'trimesh.Trimesh':
+    m = mesh.copy()
+    if abs(float(scale) - 1.0) > 1e-12:
+        m.apply_scale(float(scale))
+    _ = m.edges_unique
+    return m
+
+def geometry_stats(mesh: 'trimesh.Trimesh') -> dict:
+    wat = bool(mesh.is_watertight)
+    vol = float(mesh.volume) if wat else None
+    return {
+        'faces': int(len(mesh.faces)),
+        'verts': int(len(mesh.vertices)),
+        'bounds': mesh.bounds.tolist(),
+        'extents': (mesh.bounds[1] - mesh.bounds[0]).tolist(),
+        'area': float(mesh.area),
+        'volume': vol,
+        'watertight': wat,
+        'name': mesh.metadata.get('name') or '',
+    }
+
+# ---- Env-box helpers (unchanged) ----
+def _extents_from_bounds(bounds: np.ndarray) -> np.ndarray:
+    return (bounds[1] - bounds[0]).astype(np.float64)
+
+def compute_aabb(mesh: 'trimesh.Trimesh'):
+    bounds = mesh.bounds
+    center = bounds.mean(axis=0)
+    ext = _extents_from_bounds(bounds)
+    return center, ext, np.eye(4)
+
+def compute_obb(mesh: 'trimesh.Trimesh'):
+    try:
+        obb = mesh.bounding_box_oriented
+        T = np.array(obb.primitive.transform, dtype=np.float64)
+        ext = np.array(obb.primitive.extents, dtype=np.float64)
+        center = T[:3, 3]
+        return center, ext, T
+    except Exception:
+        c, e, T = compute_aabb(mesh)
+        return c, e, T
+
+def expand_extents(extents: np.ndarray, margin: float) -> np.ndarray:
+    margin = max(float(margin), 0.0)
+    return extents * (1.0 + margin)
+
+def make_box_trimesh(center: np.ndarray, extents: np.ndarray, transform: np.ndarray | None = None) -> 'trimesh.Trimesh':
+    box = trimesh.creation.box(extents=extents)
+    T = np.eye(4)
+    if transform is not None:
+        T[:] = transform
+        import numpy as _np
+        U, _, Vt = _np.linalg.svd(T[:3,:3]); T[:3,:3] = U @ Vt
+    T[:3, 3] = np.asarray(center, dtype=np.float64)
+    box.apply_transform(T)
+    return box
+
+def build_environment_box(mesh: 'trimesh.Trimesh', mode: str = 'obb', margin: float = 0.05) -> 'trimesh.Trimesh':
+    mode = (mode or 'obb').lower()
+    if mode == 'obb':
+        center, ext, T = compute_obb(mesh)
+        import numpy as _np
+        ext = expand_extents(ext, margin)
+        U, _, Vt = _np.linalg.svd(T[:3,:3]); R = U @ Vt
+        T_clean = _np.eye(4); T_clean[:3,:3] = R; T_clean[:3,3] = center
+        return make_box_trimesh(center=center, extents=ext, transform=T_clean)
+    else:
+        center, ext, _ = compute_aabb(mesh)
+        ext = expand_extents(ext, margin)
+        return make_box_trimesh(center=center, extents=ext, transform=None)
+
+def unit_environment_box() -> 'trimesh.Trimesh':
+    return trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+
+def env_extents_from_mesh(box_mesh: 'trimesh.Trimesh'):
+    ext = (box_mesh.bounds[1] - box_mesh.bounds[0]).astype(float)
+    return tuple(float(e) for e in ext)
+
+def env_surface_volume(extents: Tuple[float,float,float]):
+    Lx, Ly, Lz = extents
+    surf = 2.0*(Lx*Ly + Lx*Lz + Ly*Lz)
+    vol  = Lx*Ly*Lz
+    return surf, vol
+
+def env_floor_ceiling_walls(extents: Tuple[float,float,float]):
+    Lx, Ly, Lz = extents
+    floor = Lx*Ly
+    ceil  = floor
+    walls = 2.0*(Lx*Lz + Ly*Lz)
+    return floor, ceil, walls
+
+# ---- Loader that actually uses the adaptive splitter ----
+def load_scene(path: str) -> list[MeshNode]:
+    out: List[MeshNode] = []
+    obj = trimesh.load(path, force='scene')
+
+    # Multi-geometry scenes (OBJ/GLTF)
+    if isinstance(obj, trimesh.Scene) and len(obj.geometry) > 0:
+        for name, g in obj.geometry.items():
+            if not isinstance(g, trimesh.Trimesh):
+                try: g = g.as_trimesh()
+                except Exception: continue
+            g = _clean(g)
+            uid = new_id('M')
+            out.append(MeshNode(name=name or f'Part_{uid}', uid=uid, path=path, geom=g))
+        if out: return out
+
+    # Coerce single-geometry scene to mesh
+    if isinstance(obj, trimesh.Scene) and len(obj.geometry) == 1:
+        try: obj = list(obj.geometry.values())[0].as_trimesh()
+        except Exception: pass
+
+    # Mesh path
+    if isinstance(obj, trimesh.Trimesh):
+        mesh = _clean(obj)
+
+        # NEW: call your self-tuning welded-room segmenter (with pre-pass)
+        parts = segment_welded_room(mesh, force_room6=False, log=None)  # logging via env var (see below)
+
+        if parts and len(parts) >= 1:
+            nodes: List[MeshNode] = []
+            for p in parts:
+                uid = new_id('M')
+                nodes.append(MeshNode(name=p.name or f'Part_{uid}', uid=uid, path=path, geom=p.mesh))
+            return nodes
+
+        # Fallbacks, just in case
+        islands = mesh.split(only_watertight=False)
+        if len(islands) > 1:
+            nodes: List[MeshNode] = []
+            for i, sm in enumerate(islands):
+                uid = new_id('M'); nodes.append(MeshNode(name=f'Island_{i}', uid=uid, path=path, geom=sm))
+            return nodes
+
+        uid = new_id('M')
+        return [MeshNode(name='Part_0', uid=uid, path=path, geom=mesh)]
+
+    # Unknown type: coerce
+    try:
+        m = obj.as_trimesh()
+        m = _clean(m)
+        uid = new_id('M')
+        return [MeshNode(name='Part_0', uid=uid, path=path, geom=m)]
+    except Exception:
+        return out
+
+
+
+### FILE: C:\ATLAS\atlas\io\materials.py
+from __future__ import annotations
+import json, glob, os
+from typing import Optional
+from atlas.core.materials import Material, MaterialLibrary
+
+def _clip01(x): 
+    try: 
+        return max(0.0, min(1.0, float(x)))
+    except Exception:
+        return 0.0
+
+def load_first_library(search_dir: str = r'C:\ATLAS\materials',
+                       fallback_pkg_path: str = None) -> MaterialLibrary:
+    # Find the first *.json in the materials folder
+    candidates = sorted(glob.glob(os.path.join(search_dir, '*.json')))
+    data = None
+    path = None
+    if candidates:
+        path = candidates[0]
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    elif fallback_pkg_path and os.path.exists(fallback_pkg_path):
+        with open(fallback_pkg_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+
+    if data is None:
+        # minimal built-in default with octave bands
+        bands = [125,250,500,1000,2000,4000,8000]
+        lib = MaterialLibrary(bands_hz=bands)
+        lib.materials['Concrete'] = Material('Concrete', bands, [0.02]*7, [0.05]*7, 'reflective_low', 'Default')
+        lib.materials['Carpet']   = Material('Carpet', bands, [0.02,0.06,0.14,0.37,0.60,0.65,0.70], [0.20]*7, 'porous', 'Default')
+        return lib
+
+    # Try to parse your 1/3-oct schema (name -> {kind, alpha[], scatter[]})
+    meta = data.get('_meta', {})
+    bands = meta.get('bands_hz') or data.get('bands_hz')
+    if not bands or not isinstance(bands, list):
+        raise ValueError('Material library missing bands_hz metadata.')
+
+    mats = {}
+    materials = data.get('materials') or {}
+    for name, spec in materials.items():
+        alpha   = [ _clip01(v) for v in spec.get('alpha', []) ]
+        scatter = [ _clip01(v) for v in spec.get('scatter', [0.1]*len(alpha)) ]
+        # Pad or trim to bands length
+        if len(alpha)   < len(bands): alpha   = alpha + [alpha[-1]]*(len(bands)-len(alpha))
+        if len(scatter) < len(bands): scatter = scatter + [scatter[-1]]*(len(bands)-len(scatter))
+        alpha   = alpha[:len(bands)]
+        scatter = scatter[:len(bands)]
+        mats[name] = Material(
+            name=name, bands_hz=bands,
+            alpha=alpha, scatter=scatter,
+            kind=spec.get('kind', 'generic'),
+            notes=spec.get('notes', '')
+        )
+    return MaterialLibrary(bands_hz=bands, materials=mats)
+
+def search_materials(lib: MaterialLibrary, query: str):
+    q = (query or '').strip().lower()
+    if not q: 
+        return lib.names()
+    return [n for n in lib.names() if q in n.lower()]
+
+
+
+### FILE: C:\ATLAS\atlas\io\__init__.py
+
+
+
+
+### FILE: C:\ATLAS\atlas\ui\main_window.py
+from __future__ import annotations
+import os
+import numpy as np
+from PySide6 import QtCore, QtGui, QtWidgets
+from atlas.ui.viewport import VispyViewport
+from atlas.ui.materials_panel import MaterialsPanel
+from atlas.core.scene import SceneModel
+from atlas.core.materials import MaterialAssignment, color_for_material
+from atlas.io.materials import load_first_library
+from atlas.io.geometry import (
+    load_scene, scaled_copy, geometry_stats,
+    build_environment_box, unit_environment_box,
+    env_extents_from_mesh, env_surface_volume, env_floor_ceiling_walls
+)
+from atlas.analysis.classifier import classify_parts, default_class_to_material
+
+_UNIT_SCALE = {'m': 1.0, 'cm': 0.01, 'mm': 0.001}
+
+def _fmt_area(a): return f'{a:.2f} m²'
+def _fmt_vol(v):  return f'{v:.2f} m³'
+def _fmt_ext(e):
+    Lx, Ly, Lz = e
+    return f'{Lx:.2f}×{Ly:.2f}×{Lz:.2f} m (X×Y×Z)'
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle('ATLAS — Room Acoustics Simulator')
+        self.resize(1600, 960)
+
+        # State
+        self.scene_model = SceneModel()
+        self._assign = MaterialAssignment()
+        self._classByUid = {}  # uid -> (label, confidence)
+        self._classToMat = default_class_to_material()
+
+        fallback = os.path.join(os.path.dirname(__file__), '..', 'data', 'materials.json')
+        self._matlib = load_first_library(search_dir=r'C:\ATLAS\materials', fallback_pkg_path=fallback)
+
+        # Central tabs
+        self.tabs = QtWidgets.QTabWidget()
+        self.viewport = VispyViewport(self)
+        self.tabs.addTab(self.viewport, '3D View')
+        self.tabs.addTab(QtWidgets.QWidget(), 'RT Curve')
+        self.tabs.addTab(QtWidgets.QWidget(), 'Spectrogram')
+        self.setCentralWidget(self.tabs)
+
+        # Docks
+        self._build_controls_dock()
+        self._build_project_dock()
+        self._build_materials_dock()
+
+        # Status + Menus
+        self._build_statusbar()
+        self._build_menus()
+
+        # Demo
+        self.viewport.show_demo_box((3.0,3.0,3.0))
+        self.infoLabel.setText('Ready — demo cube shown.')
+
+        # FPS tick
+        self._timer = QtCore.QTimer(self)
+        self._timer.timeout.connect(lambda: self.fpsLabel.setText('FPS: ~60'))
+        self._timer.start(1000)
+
+    # -------- UI builders --------
+    def _build_controls_dock(self):
+        dock = QtWidgets.QDockWidget('Controls', self)
+        dock.setObjectName('ControlsDock')
+        dock.setFeatures(QtWidgets.QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+        self.addDockWidget(QtCore.Qt.LeftDockWidgetArea, dock)
+
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w); v.setContentsMargins(8,8,8,8); v.setSpacing(10)
+
+        g1 = QtWidgets.QGroupBox('1. Geometry  Scene'); f1 = QtWidgets.QFormLayout(g1)
+        self.units = QtWidgets.QComboBox(); self.units.addItems(['m','cm','mm'])
+        self.btnApplyUnits = QtWidgets.QPushButton('Apply Units to Display')
+        self.btnLoad = QtWidgets.QPushButton('Load 3D model...')
+        self.btnDemo = QtWidgets.QPushButton('Show demo box')
+        self.chkContain = QtWidgets.QCheckBox('Contain in environment box'); self.chkContain.setChecked(True)
+        self.cmbMode = QtWidgets.QComboBox(); self.cmbMode.addItems(['OBB (oriented)','AABB (axis-aligned)'])
+        self.marginSpin = QtWidgets.QDoubleSpinBox(); self.marginSpin.setRange(0.0, 1.0); self.marginSpin.setSingleStep(0.01); self.marginSpin.setValue(0.05); self.marginSpin.setSuffix(' (fraction)')
+        self.btnRebuildEnv = QtWidgets.QPushButton('Rebuild Environment Box')
+        self.chkWire = QtWidgets.QCheckBox('Wireframe'); self.chkWire.setChecked(True)
+        self.chkSolid = QtWidgets.QCheckBox('Solid (translucent)')
+
+        # Camera row
+        self.btnFit = QtWidgets.QPushButton('Fit')
+        self.btnTop = QtWidgets.QPushButton('Top')
+        self.btnFront = QtWidgets.QPushButton('Front')
+        self.btnRight = QtWidgets.QPushButton('Right')
+        self.btnIso = QtWidgets.QPushButton('ISO')
+
+        # Classifier row
+        self.btnClassify = QtWidgets.QPushButton('Auto-Classify Parts')
+        self.btnApplyByClass = QtWidgets.QPushButton('Apply Materials by Class')
+
+        f1.addRow('Units', self.units)
+        f1.addRow(self.btnApplyUnits)
+        f1.addRow(self.btnLoad)
+        f1.addRow(self.btnDemo)
+        f1.addRow(self.chkContain)
+        f1.addRow('Mode', self.cmbMode)
+        f1.addRow('Margin', self.marginSpin)
+        f1.addRow(self.btnRebuildEnv)
+        f1.addRow(self.chkWire)
+        f1.addRow(self.chkSolid)
+
+        camRow = QtWidgets.QHBoxLayout()
+        for b in (self.btnFit, self.btnTop, self.btnFront, self.btnRight, self.btnIso):
+            camRow.addWidget(b)
+        f1.addRow(camRow)
+
+        f1.addRow(self.btnClassify)
+        f1.addRow(self.btnApplyByClass)
+
+        v.addWidget(g1)
+        v.addStretch(1)
+        dock.setWidget(w)
+
+        # wiring (controls)
+        self.btnLoad.clicked.connect(self._import_geometry)
+        self.btnDemo.clicked.connect(self._show_demo)
+        self.btnRebuildEnv.clicked.connect(self._rebuild_env)
+        self.btnApplyUnits.clicked.connect(self._apply_units_to_display)
+        self.chkWire.toggled.connect(self._toggle_wire)
+        self.chkSolid.toggled.connect(self._toggle_solid)
+        self.btnFit.clicked.connect(self.viewport.fit_view)
+        self.btnTop.clicked.connect(lambda: self.viewport.snap_camera('top'))
+        self.btnFront.clicked.connect(lambda: self.viewport.snap_camera('front'))
+        self.btnRight.clicked.connect(lambda: self.viewport.snap_camera('right'))
+        self.btnIso.clicked.connect(lambda: self.viewport.snap_camera('iso'))
+        self.btnClassify.clicked.connect(self._auto_classify)
+        self.btnApplyByClass.clicked.connect(self._apply_materials_by_class)
+
+    def _build_project_dock(self):
+        self.projectDock = QtWidgets.QDockWidget('Project', self)
+        self.addDockWidget(QtCore.Qt.LeftDockWidgetArea, self.projectDock)
+        self.projectTree = QtWidgets.QTreeWidget()
+        # Add "Class" column right before "Material"
+        self.projectTree.setHeaderLabels(['Name','Type','Class','Material','Faces','Verts','UID'])
+        self.projectTree.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.projectTree.itemSelectionChanged.connect(self._on_project_selection_changed)
+        self.projectDock.setWidget(self.projectTree)
+
+    def _build_materials_dock(self):
+        self.materialsDock = QtWidgets.QDockWidget('Materials', self)
+        self.addDockWidget(QtCore.Qt.RightDockWidgetArea, self.materialsDock)
+        self.materialsPanel = MaterialsPanel(self._matlib, self.materialsDock)
+        self.materialsPanel.assignRequested.connect(self._assign_material_to_selection)
+        self.materialsDock.setWidget(self.materialsPanel)
+
+    def _build_statusbar(self):
+        self.status = QtWidgets.QStatusBar(); self.setStatusBar(self.status)
+        self.infoLabel = QtWidgets.QLabel(''); self.infoLabel.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self.fpsLabel = QtWidgets.QLabel('FPS: --')
+        self.status.addWidget(self.infoLabel, 1); self.status.addPermanentWidget(self.fpsLabel)
+
+    def _build_menus(self):
+        mb = self.menuBar()
+        fileMenu = mb.addMenu('&File')
+        actImport = QtGui.QAction('Import OBJ/STL/GLTF...', self)
+        actExit = QtGui.QAction('Exit', self)
+        actImport.triggered.connect(self._import_geometry); actExit.triggered.connect(self.close)
+        fileMenu.addAction(actImport); fileMenu.addSeparator(); fileMenu.addAction(actExit)
+        mb.addMenu('&Edit'); mb.addMenu('&View'); mb.addMenu('&Tools'); mb.addMenu('&Help')
+
+    # -------- Actions --------
+    def _show_demo(self):
+        self.scene_model.clear()
+        self.viewport.clear_scene()
+        self.projectTree.clear()
+        self._classByUid.clear()
+        self.viewport.show_demo_box((3.0,3.0,3.0))
+        self.infoLabel.setText('Demo cube — 3×3×3 m')
+
+    def _import_geometry(self):
+        dlg = QtWidgets.QFileDialog(self, 'Import Geometry', '', 'Meshes (*.obj *.stl *.ply *.glb *.gltf)')
+        dlg.setFileMode(QtWidgets.QFileDialog.ExistingFile)
+        if not dlg.exec(): return
+        path = dlg.selectedFiles()[0]
+
+        try:
+            parts = load_scene(path)
+            if not parts:
+                QtWidgets.QMessageBox.information(self, 'Import', 'No geometry found.'); return
+
+            # Reset
+            self.scene_model.clear()
+            self.viewport.clear_scene()
+            self.projectTree.clear()
+            self._classByUid.clear()
+
+            # Add parts
+            total_faces = 0; total_verts = 0
+            for node in parts:
+                self.scene_model.add_nodes([node])
+
+                # color by current material (likely "(none)" at first)
+                mat_name = self._assign.get_for_mesh(node.uid) or '(none)'
+                rgba = color_for_material(mat_name)
+                self.viewport.add_submesh(node.uid, node.geom, solid_rgba=rgba)
+
+                st = geometry_stats(node.geom)
+                total_faces += st['faces']; total_verts += st['verts']
+
+                # Initially no class; fill column with "(unknown)"
+                item = QtWidgets.QTreeWidgetItem([node.name, 'Mesh', '(unknown)', mat_name, str(st['faces']), str(st['verts']), node.uid])
+                self.projectTree.addTopLevelItem(item)
+
+            # Build environment from combined bounds if enabled
+            if self.chkContain.isChecked():
+                try:
+                    all_bounds = np.array([n.geom.bounds for n in parts], dtype=float)
+                    mins = all_bounds[:,0,:].min(axis=0); maxs = all_bounds[:,1,:].max(axis=0)
+                    import trimesh
+                    merged = trimesh.creation.box(extents=(maxs - mins))
+                    merged.apply_translation((mins + maxs)/2.0)
+                    mode = 'obb' if self.cmbMode.currentIndex() == 0 else 'aabb'
+                    box = build_environment_box(merged, mode=mode, margin=float(self.marginSpin.value()))
+                    self.viewport.show_environment_box_from_trimesh(box)
+                except Exception:
+                    self.viewport.clear_environment()
+            else:
+                self.viewport.clear_environment()
+
+            # Select first, fit, info
+            if self.projectTree.topLevelItemCount():
+                self.projectTree.setCurrentItem(self.projectTree.topLevelItem(0))
+            self.viewport.fit_view()
+            self.infoLabel.setText(f'Loaded {self.projectTree.topLevelItemCount()} parts | Faces {total_faces}  Verts {total_verts}  | Materials assigned: {len(self._assign.by_mesh_uid)}')
+
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, 'Import error', str(e))
+
+    def _apply_units_to_display(self):
+        self.viewport.fit_view()
+
+    def _rebuild_env(self):
+        if self.projectTree.topLevelItemCount() == 0:
+            self.viewport.clear_environment(); return
+        try:
+            import trimesh
+            parts = self.scene_model.nodes
+            all_bounds = np.array([n.geom.bounds for n in parts], dtype=float)
+            mins = all_bounds[:,0,:].min(axis=0); maxs = all_bounds[:,1,:].max(axis=0)
+            merged = trimesh.creation.box(extents=(maxs - mins)); merged.apply_translation((mins + maxs)/2.0)
+            if self.chkContain.isChecked():
+                mode = 'obb' if self.cmbMode.currentIndex() == 0 else 'aabb'
+                box = build_environment_box(merged, mode=mode, margin=float(self.marginSpin.value()))
+                self.viewport.show_environment_box_from_trimesh(box)
+            else:
+                self.viewport.clear_environment()
+            self.viewport.fit_view()
+        except Exception:
+            self.viewport.clear_environment()
+
+    def _toggle_wire(self, on: bool):
+        self.viewport.set_wire_visible(bool(on))
+
+    def _toggle_solid(self, on: bool):
+        self.viewport.set_solid_visible(bool(on))
+
+    def _on_project_selection_changed(self):
+        items = self.projectTree.selectedItems()
+        uid = items[-1].text(6) if items else None
+        self.viewport.highlight_uid(uid)
+
+    # -------- Classifier hooks --------
+    def _auto_classify(self):
+        nodes = self.scene_model.nodes
+        if not nodes:
+            return
+        self._classByUid = classify_parts(nodes)
+        # Update tree
+        for i in range(self.projectTree.topLevelItemCount()):
+            it = self.projectTree.topLevelItem(i)
+            uid = it.text(6)
+            label, conf = self._classByUid.get(uid, ('(unknown)', 0.0))
+            it.setText(2, f'{label} ({conf:.2f})')
+        self.status.showMessage('Auto-classification complete.', 3000)
+
+    def _apply_materials_by_class(self):
+        if not self._classByUid:
+            self._auto_classify()  # run first if not done
+        count = 0
+        for i in range(self.projectTree.topLevelItemCount()):
+            it = self.projectTree.topLevelItem(i)
+            uid = it.text(6)
+            label_conf = self._classByUid.get(uid)
+            if not label_conf:
+                continue
+            label = label_conf[0]
+            mat = self._classToMat.get(label, '(none)')
+            # Set assignment + color
+            self._assign.set_for_mesh(uid, mat)
+            it.setText(3, mat)
+            rgba = color_for_material(mat)
+            self.viewport.set_material_color(uid, rgba)
+            count += 1
+        self.status.showMessage(f'Applied materials by class to {count} part(s).', 3000)
+
+    # -------- Materials assignment (manual) --------
+    def _assign_material_to_selection(self, material_name: str):
+        items = self.projectTree.selectedItems()
+        if not items:
+            QtWidgets.QMessageBox.information(self, 'Assign material', 'Select one or more parts in the Project tree first.')
+            return
+        for it in items:
+            uid = it.text(6)
+            self._assign.set_for_mesh(uid, material_name)
+            it.setText(3, material_name)
+            rgba = color_for_material(material_name)
+            self.viewport.set_material_color(uid, rgba)
+        self.status.showMessage(f"Assigned '{material_name}' to {len(items)} part(s).", 3000)
+        self.infoLabel.setText(self.infoLabel.text().split('|')[0] + f' | Materials assigned: {len(self._assign.by_mesh_uid)}')
+
+
+
+### FILE: C:\ATLAS\atlas\ui\materials_panel.py
+from __future__ import annotations
+from PySide6 import QtCore, QtWidgets
+from atlas.core.materials import MaterialLibrary, Material
+from atlas.io.materials import search_materials
+
+class MaterialsPanel(QtWidgets.QWidget):
+    assignRequested = QtCore.Signal(str)  # emits material name
+
+    def __init__(self, lib: MaterialLibrary, parent=None):
+        super().__init__(parent)
+        self.lib = lib
+        self._build_ui()
+        self._refresh('')
+
+    def _build_ui(self):
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(6,6,6,6); v.setSpacing(6)
+
+        searchRow = QtWidgets.QHBoxLayout()
+        self.searchEdit = QtWidgets.QLineEdit(); self.searchEdit.setPlaceholderText('Search materials…')
+        self.searchEdit.textChanged.connect(self._refresh)
+        searchRow.addWidget(self.searchEdit)
+
+        self.list = QtWidgets.QListWidget()
+        self.list.itemSelectionChanged.connect(self._update_details)
+        self.list.itemDoubleClicked.connect(self._emit_assign)
+
+        self.details = QtWidgets.QTextEdit(); self.details.setReadOnly(True); self.details.setFixedHeight(120)
+
+        btnRow = QtWidgets.QHBoxLayout()
+        self.btnAssign = QtWidgets.QPushButton('Assign to Selected Mesh')
+        self.btnAssign.clicked.connect(self._emit_assign)
+        btnRow.addWidget(self.btnAssign)
+
+        v.addLayout(searchRow); v.addWidget(self.list); v.addWidget(self.details); v.addLayout(btnRow)
+
+    def _refresh(self, text: str):
+        names = search_materials(self.lib, text)
+        self.list.clear()
+        for n in names:
+            self.list.addItem(n)
+        if self.list.count():
+            self.list.setCurrentRow(0)
+
+    def _update_details(self):
+        items = self.list.selectedItems()
+        if not items: 
+            self.details.setPlainText('')
+            return
+        name = items[0].text()
+        m = self.lib.get(name)
+        if not m:
+            self.details.setPlainText('')
+            return
+        lines = [f'Name: {m.name}', f'Kind: {m.kind}', f'Bands: {len(m.bands_hz)} ({m.bands_hz[0]}–{m.bands_hz[-1]} Hz)']
+        if m.notes: lines.append(f'Notes: {m.notes}')
+        # quick NRC-ish summary around 250–2k if present
+        try:
+            idxs = [m.bands_hz.index(x) for x in (250,500,1000,2000) if x in m.bands_hz]
+            if idxs:
+                nrc = sum(m.alpha[i] for i in idxs)/len(idxs)
+                lines.append(f'~Midband α (≈NRC): {nrc:.2f}')
+        except Exception:
+            pass
+        self.details.setPlainText('\n'.join(lines))
+
+    def _emit_assign(self):
+        items = self.list.selectedItems()
+        if not items: 
+            return
+        self.assignRequested.emit(items[0].text())
+
+
+
+### FILE: C:\ATLAS\atlas\ui\viewport.py
+from __future__ import annotations
+import numpy as np
+from PySide6 import QtWidgets
+from vispy import app as vispy_app
+from vispy import scene
+from vispy.scene import visuals
+
+vispy_app.use_app('pyside6')
+
+_WIRE_NORMAL = (0.0, 1.0, 0.0, 1.0)   # neon green
+_WIRE_HILITE = (1.0, 1.0, 0.2, 1.0)   # yellow for selection
+_ENV_COLOR   = (0.0, 0.8, 1.0, 1.0)   # cyan env wire
+
+class VispyViewport(QtWidgets.QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.canvas = scene.SceneCanvas(keys=None, bgcolor='black', size=(980, 700), show=False)
+        self.view = self.canvas.central_widget.add_view()
+        self.view.camera = 'turntable'
+        self.view.camera.fov = 45
+        self.view.camera.distance = 6.0
+
+        self.grid = visuals.GridLines(color=(0.25,0.25,0.25,1.0))
+        self.view.add(self.grid)
+        self.axes = visuals.XYZAxis(parent=self.view.scene)
+
+        # uid -> {'wire':Line, 'solid':Mesh}
+        self._visuals = {}
+        self._env = None
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0,0,0,0)
+        lay.addWidget(self.canvas.native)
+
+    # ---------- Scene ----------
+    def clear_scene(self):
+        for rec in self._visuals.values():
+            if rec.get('wire'):  rec['wire'].parent  = None
+            if rec.get('solid'): rec['solid'].parent = None
+        self._visuals.clear()
+        self.clear_environment()
+
+    def add_submesh(self, uid: str, geom, solid_rgba=(0.0,1.0,0.0,0.3)):
+        V = np.asarray(geom.vertices, dtype=np.float32)
+        F = np.asarray(geom.faces, dtype=np.uint32)
+        edges = geom.edges_unique
+        pos = V[edges.reshape(-1)]
+        connect = np.arange(pos.shape[0], dtype=np.int32).reshape(-1, 2)
+        wire = visuals.Line(pos=pos, connect=connect, color=_WIRE_NORMAL, method='gl', width=1.0, parent=self.view.scene)
+        solid = None
+        if V.size and F.size:
+            solid = visuals.Mesh(vertices=V, faces=F, color=solid_rgba, shading='smooth', parent=self.view.scene)
+        self._visuals[uid] = {'wire': wire, 'solid': solid}
+
+    def set_material_color(self, uid: str, rgba):
+        rec = self._visuals.get(uid)
+        if not rec: return
+        if rec.get('solid'):
+            rec['solid'].set_data(color=rgba)
+
+    def set_wire_visible(self, on: bool):
+        for rec in self._visuals.values():
+            if rec.get('wire'):
+                rec['wire'].visible = bool(on)
+
+    def set_solid_visible(self, on: bool):
+        for rec in self._visuals.values():
+            if rec.get('solid'):
+                rec['solid'].visible = bool(on)
+
+    def highlight_uid(self, uid: str | None):
+        for k, rec in self._visuals.items():
+            wire = rec.get('wire')
+            if wire:
+                wire.set_data(color=_WIRE_HILITE if k == uid else _WIRE_NORMAL)
+
+    # ---------- Environment ----------
+    def clear_environment(self):
+        if self._env is not None:
+            self._env.parent = None
+            self._env = None
+
+    def show_environment_box_from_trimesh(self, box_mesh):
+        V = np.asarray(box_mesh.vertices, dtype=np.float32)
+        edges = box_mesh.edges_unique
+        pos = V[edges.reshape(-1)]
+        connect = np.arange(pos.shape[0], dtype=np.int32).reshape(-1, 2)
+        if self._env is None:
+            self._env = visuals.Line(pos=pos, connect=connect, color=_ENV_COLOR, method='gl', width=1.0, parent=self.view.scene)
+        else:
+            self._env.set_data(pos=pos, connect=connect, color=_ENV_COLOR, width=1.0)
+
+    # ---------- Camera ----------
+    def fit_view(self):
+        pts = []
+        for rec in self._visuals.values():
+            w = rec.get('wire'); s = rec.get('solid')
+            if w is not None and getattr(w, 'pos', None) is not None:
+                pts.append(np.asarray(w.pos))
+            elif s is not None and getattr(s, 'mesh_data', None) is not None:
+                pts.append(np.asarray(s.mesh_data.get_vertices()))
+        if self._env is not None and getattr(self._env, 'pos', None) is not None:
+            pts.append(np.asarray(self._env.pos))
+        if not pts:
+            return
+        pos = np.concatenate(pts, axis=0)
+        center = pos.mean(axis=0)
+        size = (pos.max(axis=0) - pos.min(axis=0)).max()
+        self.view.camera.center = center
+        self.view.camera.distance = max(3.0, float(size) * 1.2)
+
+    def snap_camera(self, view: str):
+        v = (view or '').lower()
+        cam = self.view.camera
+        if v == 'top':
+            cam.elevation = 90; cam.azimuth = 0
+        elif v == 'front':
+            cam.elevation = 0; cam.azimuth = 0
+        elif v == 'right':
+            cam.elevation = 0; cam.azimuth = 90
+        else:
+            cam.elevation = 30; cam.azimuth = 45
+
+    # ---------- Demo ----------
+    def show_demo_box(self, extents=(2.0,2.0,2.0)):
+        import trimesh
+        self.clear_scene()
+        m = trimesh.creation.box(extents=extents)
+        self.add_submesh('DEMO', m, solid_rgba=(0.0,1.0,0.0,0.3))
+        self.fit_view()
+
+
+
+### FILE: C:\ATLAS\atlas\ui\__init__.py
+
+
+
+

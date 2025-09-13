@@ -1,0 +1,163 @@
+﻿from __future__ import annotations
+from typing import List, Tuple
+import numpy as np
+import trimesh
+from atlas.core.scene import MeshNode, new_id
+from atlas.analysis.segment_adaptive import segment_welded_room  # << uses your mesh-contrast pre-pass
+
+# ---- Cleanup ----
+def _clean(m: 'trimesh.Trimesh') -> 'trimesh.Trimesh':
+    for fn in ('remove_degenerate_faces','remove_duplicate_faces','remove_infinite_values','fill_holes'):
+        f = getattr(m, fn, None)
+        if callable(f):
+            try: f()
+            except Exception: pass
+    _ = m.edges_unique
+    return m
+
+# ---- Public utils (kept for UI) ----
+def scaled_copy(mesh: 'trimesh.Trimesh', scale: float) -> 'trimesh.Trimesh':
+    m = mesh.copy()
+    if abs(float(scale) - 1.0) > 1e-12:
+        m.apply_scale(float(scale))
+    _ = m.edges_unique
+    return m
+
+def geometry_stats(mesh: 'trimesh.Trimesh') -> dict:
+    wat = bool(mesh.is_watertight)
+    vol = float(mesh.volume) if wat else None
+    return {
+        'faces': int(len(mesh.faces)),
+        'verts': int(len(mesh.vertices)),
+        'bounds': mesh.bounds.tolist(),
+        'extents': (mesh.bounds[1] - mesh.bounds[0]).tolist(),
+        'area': float(mesh.area),
+        'volume': vol,
+        'watertight': wat,
+        'name': mesh.metadata.get('name') or '',
+    }
+
+# ---- Env-box helpers (unchanged) ----
+def _extents_from_bounds(bounds: np.ndarray) -> np.ndarray:
+    return (bounds[1] - bounds[0]).astype(np.float64)
+
+def compute_aabb(mesh: 'trimesh.Trimesh'):
+    bounds = mesh.bounds
+    center = bounds.mean(axis=0)
+    ext = _extents_from_bounds(bounds)
+    return center, ext, np.eye(4)
+
+def compute_obb(mesh: 'trimesh.Trimesh'):
+    try:
+        obb = mesh.bounding_box_oriented
+        T = np.array(obb.primitive.transform, dtype=np.float64)
+        ext = np.array(obb.primitive.extents, dtype=np.float64)
+        center = T[:3, 3]
+        return center, ext, T
+    except Exception:
+        c, e, T = compute_aabb(mesh)
+        return c, e, T
+
+def expand_extents(extents: np.ndarray, margin: float) -> np.ndarray:
+    margin = max(float(margin), 0.0)
+    return extents * (1.0 + margin)
+
+def make_box_trimesh(center: np.ndarray, extents: np.ndarray, transform: np.ndarray | None = None) -> 'trimesh.Trimesh':
+    box = trimesh.creation.box(extents=extents)
+    T = np.eye(4)
+    if transform is not None:
+        T[:] = transform
+        import numpy as _np
+        U, _, Vt = _np.linalg.svd(T[:3,:3]); T[:3,:3] = U @ Vt
+    T[:3, 3] = np.asarray(center, dtype=np.float64)
+    box.apply_transform(T)
+    return box
+
+def build_environment_box(mesh: 'trimesh.Trimesh', mode: str = 'obb', margin: float = 0.05) -> 'trimesh.Trimesh':
+    mode = (mode or 'obb').lower()
+    if mode == 'obb':
+        center, ext, T = compute_obb(mesh)
+        import numpy as _np
+        ext = expand_extents(ext, margin)
+        U, _, Vt = _np.linalg.svd(T[:3,:3]); R = U @ Vt
+        T_clean = _np.eye(4); T_clean[:3,:3] = R; T_clean[:3,3] = center
+        return make_box_trimesh(center=center, extents=ext, transform=T_clean)
+    else:
+        center, ext, _ = compute_aabb(mesh)
+        ext = expand_extents(ext, margin)
+        return make_box_trimesh(center=center, extents=ext, transform=None)
+
+def unit_environment_box() -> 'trimesh.Trimesh':
+    return trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+
+def env_extents_from_mesh(box_mesh: 'trimesh.Trimesh'):
+    ext = (box_mesh.bounds[1] - box_mesh.bounds[0]).astype(float)
+    return tuple(float(e) for e in ext)
+
+def env_surface_volume(extents: Tuple[float,float,float]):
+    Lx, Ly, Lz = extents
+    surf = 2.0*(Lx*Ly + Lx*Lz + Ly*Lz)
+    vol  = Lx*Ly*Lz
+    return surf, vol
+
+def env_floor_ceiling_walls(extents: Tuple[float,float,float]):
+    Lx, Ly, Lz = extents
+    floor = Lx*Ly
+    ceil  = floor
+    walls = 2.0*(Lx*Lz + Ly*Lz)
+    return floor, ceil, walls
+
+# ---- Loader that actually uses the adaptive splitter ----
+def load_scene(path: str) -> list[MeshNode]:
+    out: List[MeshNode] = []
+    obj = trimesh.load(path, force='scene')
+
+    # Multi-geometry scenes (OBJ/GLTF)
+    if isinstance(obj, trimesh.Scene) and len(obj.geometry) > 0:
+        for name, g in obj.geometry.items():
+            if not isinstance(g, trimesh.Trimesh):
+                try: g = g.as_trimesh()
+                except Exception: continue
+            g = _clean(g)
+            uid = new_id('M')
+            out.append(MeshNode(name=name or f'Part_{uid}', uid=uid, path=path, geom=g))
+        if out: return out
+
+    # Coerce single-geometry scene to mesh
+    if isinstance(obj, trimesh.Scene) and len(obj.geometry) == 1:
+        try: obj = list(obj.geometry.values())[0].as_trimesh()
+        except Exception: pass
+
+    # Mesh path
+    if isinstance(obj, trimesh.Trimesh):
+        mesh = _clean(obj)
+
+        # NEW: call your self-tuning welded-room segmenter (with pre-pass)
+        parts = segment_welded_room(mesh, force_room6=False, log=None)  # logging via env var (see below)
+
+        if parts and len(parts) >= 1:
+            nodes: List[MeshNode] = []
+            for p in parts:
+                uid = new_id('M')
+                nodes.append(MeshNode(name=p.name or f'Part_{uid}', uid=uid, path=path, geom=p.mesh))
+            return nodes
+
+        # Fallbacks, just in case
+        islands = mesh.split(only_watertight=False)
+        if len(islands) > 1:
+            nodes: List[MeshNode] = []
+            for i, sm in enumerate(islands):
+                uid = new_id('M'); nodes.append(MeshNode(name=f'Island_{i}', uid=uid, path=path, geom=sm))
+            return nodes
+
+        uid = new_id('M')
+        return [MeshNode(name='Part_0', uid=uid, path=path, geom=mesh)]
+
+    # Unknown type: coerce
+    try:
+        m = obj.as_trimesh()
+        m = _clean(m)
+        uid = new_id('M')
+        return [MeshNode(name='Part_0', uid=uid, path=path, geom=m)]
+    except Exception:
+        return out

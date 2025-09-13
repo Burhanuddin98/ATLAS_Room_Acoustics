@@ -1,0 +1,54 @@
+=== ATLAS Welded-Room Segmentation ===
+faces=178886 verts=89379
+  - Whole: faces=178886 area=56073783.154043
+
+=== ATLAS Force6 Segmentation ===
+
+=== ATLAS Force6 Segmentation ===
+
+=== ATLAS Force6 Segmentation ===
+
+=== ATLAS Force6 Segmentation ===
+
+=== ATLAS Force6 Segmentation ===
+
+=== ATLAS Force6 Segmentation ===
+  - Wall_West: faces=24360 area=8564241.406760
+  - Wall_East: faces=25472 area=1571318.448281
+  - Wall_South: faces=78356 area=12167014.572502
+  - Wall_North: faces=25926 area=15792348.229004
+  - Floor: faces=18413 area=9069656.784629
+  - Ceiling: faces=6359 area=8909203.712867
+
+=== ATLAS Force6 Segmentation ===
+  - Wall_West: faces=24360 area=8564241.406760
+  - Wall_East: faces=25472 area=1571318.448281
+  - Wall_South: faces=78356 area=12167014.572502
+  - Wall_North: faces=25926 area=15792348.229004
+  - Floor: faces=18413 area=9069656.784629
+  - Ceiling: faces=6359 area=8909203.712867
+
+=== ATLAS Force6 Segmentation ===
+  - Wall_West: faces=24351 area=8564241.406760
+  - Wall_East: faces=25472 area=1571318.448281
+  - Wall_South: faces=78352 area=12167014.572502
+  - Wall_North: faces=25891 area=15773849.117999
+  - Floor: faces=18411 area=9069656.784629
+  - Ceiling: faces=6359 area=8909203.712867
+
+=== ATLAS Force6 Segmentation ===
+  - Wall_West: faces=24351 area=8564241.406760
+  - Wall_East: faces=25472 area=1571318.448281
+  - Wall_South: faces=78352 area=12167014.572502
+  - Wall_North: faces=25891 area=15773849.117999
+  - Floor: faces=18411 area=9069656.784629
+  - Ceiling: faces=6359 area=8909203.712867
+
+=== ATLAS Welded-Room Segmentation ===
+  - Wall_West: faces=24351 area=8564241.406760
+  - Wall_East: faces=25472 area=1571318.448281
+  - Wall_South: faces=78352 area=12167014.572502
+  - Wall_North: faces=25891 area=15773849.117999
+  - Floor: faces=18411 area=9069656.784629
+  - Ceiling: faces=6359 area=8909203.712867
+

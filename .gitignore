@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.venv/
+.env/
+.env*/
+pip-wheel-metadata/
+.cache/
+
+# PyInstaller / build outputs
+build/
+dist/
+*.spec
+*.exe
+*.dll
+*.pdb
+*.lib
+*.obj
+*.pch
+
+# Logs & misc
+*.log
+*.tmp
+*.bak
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+Thumbs.db
+.DS_Store

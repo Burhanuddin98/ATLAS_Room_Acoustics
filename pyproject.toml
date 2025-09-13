@@ -1,0 +1,19 @@
+﻿[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atlas-acoustics"
+version = "0.0.1"
+requires-python = ">=3.11"
+dependencies = [
+  "PySide6",
+  "vispy",
+  "trimesh",
+  "numpy",
+  "scipy",
+  "soundfile",
+  "h5py",
+  "pyfftw",
+  "open3d; platform_system == \"Windows\"",
+]
